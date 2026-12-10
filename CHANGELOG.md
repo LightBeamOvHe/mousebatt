@@ -3,6 +3,25 @@
 All notable changes to this project are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.5.1] - 2026-12-06
+
+### Changed
+- **Aero glass look** for the settings window and the flyout, on top of Windows 11's
+  acrylic: a colour wash derived from the accent colour, two soft glows, a glossy
+  reflection across the top, glass cards with a faint halo and a light rim, and glossy
+  "gel" buttons, switches, progress bars and selection pills. The opaque fallback (when
+  Windows' transparency effects are off) gets the same look instead of flat white.
+- The window background is rendered once per size / theme and copied afterwards, so
+  hovering costs no more than before.
+
+### Fixed
+- The background of the settings window (and of the flyout while it slides) flickered when
+  the mouse moved fast over it. A frame was put on the translucent window in two steps
+  (clear to transparent, then blend), and Windows could show the cleared state in
+  between. It is now a single copy of the finished frame. If a graphics driver dislikes
+  that, `legacy_present = true` in `mousebatt.ini` brings the old behaviour back.
+- The version label in the settings window now follows the package version.
+
 ## [Unreleased]
 
 ### Added

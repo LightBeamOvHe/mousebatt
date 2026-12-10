@@ -127,6 +127,10 @@ pub struct Config {
     /// mouse, so nothing at all is done during play (the battery display
     /// simply stays as it was until the game ends).
     pub pause_in_game: bool,
+    /// Use the old two-step way of drawing on the translucent windows (see
+    /// `theme::set_legacy_present`). Only for a graphics driver that dislikes
+    /// the default; not written to the file unless true.
+    pub legacy_present: bool,
     /// Rate for a program recognised as a game by where it is installed but
     /// not listed in `apps`; `None` = don't recognise games.
     pub game_rate: Option<u16>,
@@ -168,6 +172,7 @@ impl Default for Config {
             sound: SoundMode::Off,
             sound_auto: false,
             pause_in_game: false,
+            legacy_present: false,
             game_rate: None,
             game_folders: Vec::new(),
             builtin_game_folders: true,
@@ -483,6 +488,10 @@ impl Config {
                 Some(b) => self.sound_auto = b,
                 None => self.warn(n, "sound_auto must be true or false"),
             },
+            "legacy_present" => match parse_bool(&lower) {
+                Some(b) => self.legacy_present = b,
+                None => self.warn(n, "legacy_present must be true or false"),
+            },
             "pause_in_game" => match parse_bool(&lower) {
                 Some(b) => self.pause_in_game = b,
                 None => self.warn(n, "pause_in_game must be true or false"),
@@ -564,6 +573,9 @@ impl Config {
         });
         out.push_str(&format!("sound_auto = {}\n", self.sound_auto));
         out.push_str(&format!("pause_in_game = {}\n", self.pause_in_game));
+        if self.legacy_present {
+            out.push_str("legacy_present = true\n");
+        }
         match self.game_rate {
             None => out.push_str("game_rate = off\n"),
             Some(hz) => out.push_str(&format!("game_rate = {hz}\n")),

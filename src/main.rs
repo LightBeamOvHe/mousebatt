@@ -8,10 +8,13 @@
 #![warn(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 mod config;
+mod flyout;
 mod hid;
+mod i18n;
 mod icon;
 mod protocol;
 mod sound;
+mod theme;
 mod ui;
 mod watch;
 
@@ -23,12 +26,13 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use config::{Action, Config, SoundMode};
+use config::{Action, Config, Fallback, SoundMode};
+use i18n::Lang;
 use icon::{BatteryGlyph, Hicon};
 use protocol::{
     read_battery, set_polling, BatteryStatus, PollingInfo, ReadResult, PULSAR_RATES,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetKeyValueW,
@@ -45,13 +49,10 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, KillTimer, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage,
-    CW_USEDEFAULT, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetTimer, TranslateMessage, CW_USEDEFAULT, MSG, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const POLL_INTERVAL_MS: u32 = 4 * 60 * 1000; // user preference: every 3-5 minutes
@@ -74,19 +75,6 @@ const TIMER_RETRY: usize = 5;
 /// One-shot, only for a tracked program Windows would not let us watch: look
 /// again whether it has exited (a few times, a few seconds apart).
 const TIMER_RECHECK: usize = 6;
-const MENU_REFRESH: usize = 1;
-const MENU_AUTOSTART: usize = 2;
-const MENU_EXIT: usize = 3;
-const MENU_AUTO: usize = 4;
-const MENU_EDIT_CFG: usize = 5;
-const MENU_RELOAD_CFG: usize = 6;
-const MENU_SETTINGS: usize = 7;
-/// Polling-rate items are `MENU_RATE_BASE + index into PollingInfo::rates`.
-const MENU_RATE_BASE: usize = 100;
-/// Battery-icon items are `MENU_GLYPH_BASE + index into BatteryGlyph::ALL`.
-const MENU_GLYPH_BASE: usize = 200;
-/// "Icon shows" items: `MENU_ICON_BASE` + 0 (battery) / 1 (polling rate).
-const MENU_ICON_BASE: usize = 300;
 
 // Not re-exported cleanly by windows-sys; values are stable Win32 ABI.
 const WM_DEVICECHANGE: u32 = 0x0219;
@@ -124,11 +112,15 @@ static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 // Main-thread UI state.
 thread_local! {
     static LAST_GOOD: RefCell<Option<BatteryStatus>> = const { RefCell::new(None) };
+    static LAST_STALE: Cell<bool> = const { Cell::new(false) };
+    static LAST_NO_DEVICE: Cell<bool> = const { Cell::new(true) };
+    static LAST_ASLEEP_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
     static CUR_ICON: RefCell<Option<Hicon>> = const { RefCell::new(None) };
     /// What the icon last showed, to redraw it when a display setting changes.
     static LAST_VIEW: RefCell<Option<TrayView>> = const { RefCell::new(None) };
     /// The user's battery-icon choice; loaded from the registry in `main`.
     static GLYPH: Cell<BatteryGlyph> = const { Cell::new(DEFAULT_GLYPH) };
+    static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
 }
 
 // Rules, hotkeys and what we last asked of the mouse. Main thread only.
@@ -234,7 +226,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             MAIN_HWND.store(hwnd as usize, Ordering::Relaxed);
             watch::set_exit_notification(hwnd as usize, WMAPP_PROCESS_EXIT);
             ICON_SHOWS.with(|c| c.set(load_dword(ICON_VALUE).map_or(0, |v| v.min(2) as u8)));
-            update_tray(hwnd, &TrayView::placeholder(), true);
+            LANG.with(|l| l.set(load_dword(LANG_VALUE).map_or(Lang::En, Lang::from_setting)));
+            update_tray(hwnd, &TrayView::placeholder(LANG.with(Cell::get)), true);
             // SAFETY: plain handle + id arguments; no callback pointer.
             unsafe { SetTimer(hwnd, TIMER_POLL, POLL_INTERVAL_MS, None) };
             reload_config(hwnd);
@@ -305,6 +298,90 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         ui::MSG_RELOAD_CONFIG => {
             reload_config(hwnd);
+            refresh_flyout();
+            0
+        }
+        ui::MSG_UI_SET_LANG => {
+            let lang = Lang::from_setting(wparam as u32);
+            LANG.with(|l| l.set(lang));
+            save_dword(LANG_VALUE, lang.to_setting());
+            redraw_tray_for_lang(hwnd);
+            refresh_flyout();
+            0
+        }
+        ui::MSG_UI_OPEN_INI | flyout::MSG_FLYOUT_EDIT_INI => {
+            open_config();
+            0
+        }
+        flyout::MSG_FLYOUT_REFRESH => {
+            start_poll(hwnd);
+            0
+        }
+        flyout::MSG_FLYOUT_SET_RATE => {
+            request_manual(hwnd, wparam as u16, false);
+            refresh_flyout();
+            0
+        }
+        flyout::MSG_FLYOUT_TOGGLE_AUTO => {
+            let cur = AUTO.with(Cell::get);
+            AUTO.with(|a| a.set(!cur));
+            if !cur {
+                apply_rules_now(hwnd, false);
+            }
+            refresh_flyout();
+            0
+        }
+        flyout::MSG_FLYOUT_ICON_SHOWS => {
+            if wparam < 3 {
+                ICON_SHOWS.with(|c| c.set(wparam as u8));
+                save_dword(ICON_VALUE, wparam as u32);
+                redraw_tray(hwnd);
+                refresh_flyout();
+            }
+            0
+        }
+        flyout::MSG_FLYOUT_GLYPH => {
+            if let Some(&g) = BatteryGlyph::ALL.get(wparam) {
+                GLYPH.with(|c| c.set(g));
+                save_glyph(g);
+                redraw_tray(hwnd);
+                refresh_flyout();
+            }
+            0
+        }
+        flyout::MSG_FLYOUT_AUTOSTART => {
+            set_autostart(!autostart_enabled());
+            refresh_flyout();
+            0
+        }
+        flyout::MSG_FLYOUT_LANG => {
+            let next = LANG.with(Cell::get).toggle();
+            LANG.with(|l| l.set(next));
+            save_dword(LANG_VALUE, next.to_setting());
+            redraw_tray_for_lang(hwnd);
+            ui::set_lang(next);
+            refresh_flyout();
+            0
+        }
+        flyout::MSG_FLYOUT_SETTINGS => {
+            let lang = LANG.with(Cell::get);
+            let has_rules = CFG.with(|c| c.borrow().has_rules());
+            if !has_rules {
+                ui::open_apps(hwnd, lang);
+            } else {
+                ui::open(hwnd, lang);
+            }
+            0
+        }
+        flyout::MSG_FLYOUT_RELOAD_INI => {
+            reload_config(hwnd);
+            refresh_flyout();
+            0
+        }
+        flyout::MSG_FLYOUT_EXIT => {
+            remove_tray(hwnd);
+            // SAFETY: no preconditions.
+            unsafe { PostQuitMessage(0) };
             0
         }
         WM_DEVICECHANGE => {
@@ -340,6 +417,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // from HID-polling the mouse.
                     // SAFETY: plain handle + id arguments; no callback pointer.
                     unsafe { SetTimer(hwnd, TIMER_THEME, 300, None) };
+                    flyout::on_theme_change();
+                    ui::on_theme_change();
                 }
             }
             0
@@ -370,12 +449,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_RBUTTONUP => {
-                show_menu(hwnd);
+                flyout::toggle(hwnd, flyout_state());
                 0
             }
             _ => 0,
         },
         WM_DESTROY => {
+            flyout::close();
             remove_tray(hwnd);
             // SAFETY: no preconditions.
             unsafe { PostQuitMessage(0) };
@@ -384,7 +464,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => {
             if msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) {
                 // Explorer restarted; re-add our icon.
-                update_tray(hwnd, &TrayView::placeholder(), true);
+                update_tray(hwnd, &TrayView::placeholder(LANG.with(Cell::get)), true);
                 start_poll(hwnd);
                 return 0;
             }
@@ -493,7 +573,8 @@ fn redraw_worker(hwnd: HWND) {
 
 fn on_poll_done(hwnd: HWND, result: ReadResult, flags: usize) {
     let last_pct = LAST_GOOD.with(|g| g.borrow().as_ref().map(|s| s.percent));
-    let mut view = tray_view(&result, last_pct);
+    let lang = LANG.with(Cell::get);
+    let mut view = tray_view_lang(&result, last_pct, lang);
     if view.rate_text.is_none() && matches!(result, ReadResult::NoResponse(_)) {
         // Asleep: keep showing the last rate we knew, like the stale %.
         view.rate_text = LAST_GOOD.with(|g| {
@@ -509,12 +590,27 @@ fn on_poll_done(hwnd: HWND, result: ReadResult, flags: usize) {
         _ => None,
     };
     match result {
-        ReadResult::Ok(s) => LAST_GOOD.with(|g| *g.borrow_mut() = Some(s)),
+        ReadResult::Ok(s) => {
+            LAST_STALE.with(|c| c.set(false));
+            LAST_NO_DEVICE.with(|c| c.set(false));
+            LAST_ASLEEP_NAME.with(|n| *n.borrow_mut() = None);
+            LAST_GOOD.with(|g| *g.borrow_mut() = Some(s));
+        }
         // Forget the last reading so a different mouse plugged in later
         // can't be shown with this one's percentage.
-        ReadResult::NoDevice => LAST_GOOD.with(|g| *g.borrow_mut() = None),
-        ReadResult::NoResponse(_) => {}
+        ReadResult::NoDevice => {
+            LAST_STALE.with(|c| c.set(false));
+            LAST_NO_DEVICE.with(|c| c.set(true));
+            LAST_ASLEEP_NAME.with(|n| *n.borrow_mut() = None);
+            LAST_GOOD.with(|g| *g.borrow_mut() = None);
+        }
+        ReadResult::NoResponse(product) => {
+            LAST_STALE.with(|c| c.set(true));
+            LAST_NO_DEVICE.with(|c| c.set(false));
+            LAST_ASLEEP_NAME.with(|n| *n.borrow_mut() = Some(product));
+        }
     }
+    refresh_flyout();
     if flags & POLL_TRIED != 0 {
         if flags & POLL_VERIFIED != 0 {
             RETRY_STEP.with(|r| r.set(0));
@@ -732,6 +828,7 @@ fn foreground_changed(pid: u32, exe: &str, path: &str) {
         start_poll(hwnd);
     }
     rules_changed(hwnd);
+    refresh_flyout();
 }
 
 /// "Programs started by a game launcher" (Playnite, Steam, Epic, ...): only
@@ -778,6 +875,7 @@ fn on_process_exit(hwnd: HWND, pid: u32) {
         start_poll(hwnd);
     }
     rules_changed(hwnd);
+    refresh_flyout();
 }
 
 /// Keep exactly one exit watch per program in `ACTIVE`: start the missing
@@ -930,6 +1028,7 @@ fn reload_config(hwnd: HWND) {
     for w in std::mem::take(&mut cfg.warnings) {
         warn_user(w);
     }
+    theme::set_legacy_present(cfg.legacy_present);
     CFG.with(|c| *c.borrow_mut() = cfg);
     LAUNCH_CACHE.with(|m| m.borrow_mut().clear());
     sync_hotkeys(hwnd);
@@ -1047,11 +1146,11 @@ struct TrayView {
 }
 
 impl TrayView {
-    fn placeholder() -> TrayView {
+    fn placeholder(lang: Lang) -> TrayView {
         TrayView {
             text: "…".into(),
             color: icon::COLOR_STALE,
-            tip: "mousebatt — reading…".into(),
+            tip: i18n::strings(lang).reading.into(),
             rate_text: None,
         }
     }
@@ -1067,7 +1166,13 @@ fn rate_label(hz: u16) -> String {
     }
 }
 
+#[cfg(test)]
 fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
+    tray_view_lang(result, last_pct, Lang::En)
+}
+
+fn tray_view_lang(result: &ReadResult, last_pct: Option<u8>, lang: Lang) -> TrayView {
+    let tr = i18n::strings(lang);
     match result {
         ReadResult::Ok(s) => {
             let color = if s.charging {
@@ -1079,7 +1184,11 @@ fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
             };
             let mut tip = format!("{} — {}%", s.product, s.percent);
             if s.charging {
-                tip.push_str(" (charging)");
+                let ch_word = match lang {
+                    Lang::En => "charging",
+                    Lang::Fr => "en charge",
+                };
+                tip.push_str(&format!(" ({ch_word})"));
             }
             if let Some(mv) = s.voltage_mv {
                 tip.push_str(&format!(" · {:.2} V", mv as f32 / 1000.0));
@@ -1098,20 +1207,20 @@ fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
             Some(pct) => TrayView {
                 text: pct.to_string(),
                 color: icon::COLOR_STALE,
-                tip: format!("{} — {}% (stale, mouse not responding)", product, pct),
+                tip: format!("{} — {}% ({})", product, pct, tr.stale_asleep),
                 rate_text: None,
             },
             None => TrayView {
                 text: "?".into(),
                 color: icon::COLOR_STALE,
-                tip: format!("{} — not responding (asleep?)", product),
+                tip: format!("{} — {}", product, tr.not_responding),
                 rate_text: None,
             },
         },
         ReadResult::NoDevice => TrayView {
             text: "?".into(),
             color: icon::COLOR_STALE,
-            tip: "No supported mouse found".into(),
+            tip: tr.no_device.into(),
             rate_text: None,
         },
     }
@@ -1171,165 +1280,109 @@ fn remove_tray(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-fn show_menu(hwnd: HWND) {
-    let autostart = autostart_enabled();
-    let glyph = GLYPH.with(Cell::get);
-    let polling = LAST_GOOD.with(|g| g.borrow().as_ref().and_then(|s| s.polling));
-    let has_rules = CFG.with(|c| c.borrow().has_rules());
-    let auto = AUTO.with(Cell::get);
-    let icon_shows = ICON_SHOWS.with(Cell::get);
-    let mut pt = POINT { x: 0, y: 0 };
-    // SAFETY: the menu (and the submenu it owns) is created and destroyed
-    // within this block; every string temporary lives for the full statement
-    // that passes it; `pt` is a valid out-pointer.
-    let cmd = unsafe {
-        let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, MENU_REFRESH, wide("Refresh now").as_ptr());
-        // Only shown once the mouse has reported its rate; lists what the
-        // current link (cable or dongle) can do.
-        if let Some(p) = polling {
-            let sub = CreatePopupMenu();
-            for (i, &hz) in p.rates.iter().enumerate() {
-                if hz > p.max_hz {
-                    break;
-                }
-                AppendMenuW(
-                    sub,
-                    MF_STRING | if hz == p.hz { MF_CHECKED } else { 0 },
-                    MENU_RATE_BASE + i,
-                    wide(&format!("{hz} Hz")).as_ptr(),
-                );
-            }
-            // DestroyMenu(menu) below also destroys the attached submenu.
-            AppendMenuW(menu, MF_POPUP, sub as usize, wide("Polling rate").as_ptr());
-        }
-        let icon_sub = CreatePopupMenu();
-        for (i, g) in BatteryGlyph::ALL.into_iter().enumerate() {
-            AppendMenuW(
-                icon_sub,
-                MF_STRING | if g == glyph { MF_CHECKED } else { 0 },
-                MENU_GLYPH_BASE + i,
-                wide(glyph_label(g)).as_ptr(),
-            );
-        }
-        AppendMenuW(
-            menu,
-            MF_POPUP,
-            icon_sub as usize,
-            wide("Battery icon").as_ptr(),
-        );
-        let shows_sub = CreatePopupMenu();
-        for (i, label) in ["Battery level", "Polling rate", "Both (battery over rate)"]
-            .into_iter()
-            .enumerate()
-        {
-            AppendMenuW(
-                shows_sub,
-                MF_STRING | if i == usize::from(icon_shows) { MF_CHECKED } else { 0 },
-                MENU_ICON_BASE + i,
-                wide(label).as_ptr(),
-            );
-        }
-        AppendMenuW(
-            menu,
-            MF_POPUP,
-            shows_sub as usize,
-            wide("Icon shows").as_ptr(),
-        );
-        if has_rules {
-            // Checked = the rate follows the games listed in mousebatt.ini
-            // (it changes when one starts or closes). Unchecked = it only
-            // changes when you pick a rate yourself.
-            AppendMenuW(
-                menu,
-                MF_STRING | if auto { MF_CHECKED } else { 0 },
-                MENU_AUTO,
-                wide("Switch rate automatically when a game runs").as_ptr(),
-            );
-        }
-        AppendMenuW(menu, MF_STRING, MENU_SETTINGS, wide("Settings…").as_ptr());
-        let adv_sub = CreatePopupMenu();
-        AppendMenuW(
-            adv_sub,
-            MF_STRING,
-            MENU_EDIT_CFG,
-            wide("Edit mousebatt.ini…").as_ptr(),
-        );
-        AppendMenuW(
-            adv_sub,
-            MF_STRING,
-            MENU_RELOAD_CFG,
-            wide("Reload mousebatt.ini").as_ptr(),
-        );
-        AppendMenuW(menu, MF_POPUP, adv_sub as usize, wide("Advanced").as_ptr());
-        AppendMenuW(
-            menu,
-            MF_STRING | if autostart { MF_CHECKED } else { 0 },
-            MENU_AUTOSTART,
-            wide("Start with Windows").as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, MENU_EXIT, wide("Exit").as_ptr());
-
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd); // required so the menu dismisses on outside click
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            null(),
-        );
-        DestroyMenu(menu);
-        cmd
+fn redraw_tray_for_lang(hwnd: HWND) {
+    let lang = LANG.with(Cell::get);
+    let last_good = LAST_GOOD.with(|g| g.borrow().as_ref().map(|s| BatteryStatus {
+        percent: s.percent,
+        charging: s.charging,
+        voltage_mv: s.voltage_mv,
+        product: s.product.clone(),
+        polling: s.polling,
+    }));
+    let stale = LAST_STALE.with(Cell::get);
+    let no_dev = LAST_NO_DEVICE.with(Cell::get);
+    let asleep_name = LAST_ASLEEP_NAME.with(|n| n.borrow().clone());
+    let view = if no_dev {
+        tray_view_lang(&ReadResult::NoDevice, None, lang)
+    } else if stale {
+        let last_pct = last_good.as_ref().map(|s| s.percent);
+        let prod = asleep_name.unwrap_or_else(|| {
+            last_good
+                .as_ref()
+                .map_or_else(|| "Mouse".into(), |s| s.product.clone())
+        });
+        let mut v = tray_view_lang(&ReadResult::NoResponse(prod), last_pct, lang);
+        v.rate_text = last_good
+            .as_ref()
+            .and_then(|s| s.polling)
+            .map(|p| rate_label(p.hz));
+        v
+    } else if let Some(s) = last_good {
+        tray_view_lang(&ReadResult::Ok(s), None, lang)
+    } else {
+        TrayView::placeholder(lang)
     };
-    match cmd as usize {
-        MENU_REFRESH => start_poll(hwnd),
-        MENU_AUTOSTART => set_autostart(!autostart),
-        MENU_AUTO => {
-            AUTO.with(|a| a.set(!auto));
-            if !auto {
-                // Switched on: apply what the rules want for what runs now.
-                apply_rules_now(hwnd, false);
-            }
+    update_tray(hwnd, &view, false);
+}
+
+fn flyout_state() -> flyout::FlyoutState {
+    let lang = LANG.with(Cell::get);
+    let tr = i18n::strings(lang);
+    let stale = LAST_STALE.with(Cell::get);
+    let no_device = LAST_NO_DEVICE.with(Cell::get);
+    let asleep_name = LAST_ASLEEP_NAME.with(|n| n.borrow().clone());
+
+    let (product, percent, charging, voltage_mv, polling) = LAST_GOOD.with(|g| {
+        let b = g.borrow();
+        match b.as_ref() {
+            Some(s) => (
+                asleep_name.clone().unwrap_or_else(|| s.product.clone()),
+                Some(s.percent),
+                s.charging,
+                if stale { None } else { s.voltage_mv },
+                s.polling,
+            ),
+            None => (
+                asleep_name.unwrap_or_default(),
+                None,
+                false,
+                None,
+                None,
+            ),
         }
-        MENU_SETTINGS => ui::open(hwnd),
-        MENU_EDIT_CFG => open_config(),
-        MENU_RELOAD_CFG => reload_config(hwnd),
-        MENU_EXIT => {
-            remove_tray(hwnd);
-            // SAFETY: no preconditions.
-            unsafe { PostQuitMessage(0) };
+    });
+
+    let has_rules = CFG.with(|c| c.borrow().has_rules());
+    let auto_enabled = AUTO.with(Cell::get);
+    let active_rule = if !has_rules {
+        String::new()
+    } else if !auto_enabled {
+        tr.auto_paused.to_string()
+    } else {
+        let running = ACTIVE.with(|a| a.borrow().last().map(|(e, _)| e.clone()));
+        match running {
+            Some(exe) => match rule_rate() {
+                Some(hz) => format!("{} {exe} → {hz} Hz", tr.auto_active_prefix),
+                None => format!("{} {exe}", tr.auto_active_prefix),
+            },
+            None => CFG.with(|c| match c.borrow().default {
+                Fallback::Rate(hz) => format!("{} → {hz} Hz", tr.auto_desktop),
+                Fallback::Keep => format!("{} → {}", tr.auto_desktop, tr.keep_as_is),
+            }),
         }
-        id => {
-            if let Some(shows) = id.checked_sub(MENU_ICON_BASE).filter(|&i| i < 3) {
-                ICON_SHOWS.with(|c| c.set(shows as u8));
-                save_dword(ICON_VALUE, shows as u32);
-                redraw_tray(hwnd);
-            } else if let Some(&g) = id
-                .checked_sub(MENU_GLYPH_BASE)
-                .and_then(|i| BatteryGlyph::ALL.get(i))
-            {
-                GLYPH.with(|c| c.set(g));
-                save_glyph(g);
-                redraw_tray(hwnd);
-            } else if let Some(&hz) = id
-                .checked_sub(MENU_RATE_BASE)
-                .and_then(|i| polling?.rates.get(i))
-            {
-                request_manual(hwnd, hz, false);
-            }
-        }
+    };
+
+    flyout::FlyoutState {
+        product,
+        percent,
+        charging,
+        stale,
+        no_device,
+        voltage_mv,
+        polling,
+        has_rules,
+        auto_enabled,
+        active_rule,
+        icon_shows: ICON_SHOWS.with(Cell::get),
+        glyph: GLYPH.with(Cell::get),
+        autostart: autostart_enabled(),
+        lang,
     }
 }
 
-fn glyph_label(g: BatteryGlyph) -> &'static str {
-    match g {
-        BatteryGlyph::Hidden => "Hidden",
-        BatteryGlyph::Above => "Above the number",
-        BatteryGlyph::Below => "Below the number",
+fn refresh_flyout() {
+    if flyout::is_open() {
+        flyout::update(flyout_state());
     }
 }
 
@@ -1404,6 +1457,7 @@ fn save_glyph(g: BatteryGlyph) {
 
 /// 0 = the icon shows the battery %, 1 = the polling rate.
 const ICON_VALUE: &str = "IconShows";
+const LANG_VALUE: &str = "Language";
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "MouseBatt";
@@ -1589,5 +1643,13 @@ mod tests {
         assert_eq!(v.text, "?");
         assert_eq!(v.color, icon::COLOR_STALE);
         assert_eq!(v.tip, "No supported mouse found");
+    }
+
+    #[test]
+    fn french_tooltip_localizes_states() {
+        let v = tray_view_lang(&status(42, true, None), None, Lang::Fr);
+        assert_eq!(v.tip, "X3 — 42% (en charge)");
+        let nd = tray_view_lang(&ReadResult::NoDevice, None, Lang::Fr);
+        assert_eq!(nd.tip, i18n::strings(Lang::Fr).no_device);
     }
 }
